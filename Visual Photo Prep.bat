@@ -145,6 +145,27 @@ def mask_path(folder, path):
     return Path(folder) / EDIT_DIR / f"{Path(path).stem}.mask.png"
 
 
+def results_path(folder):
+    return Path(folder) / EDIT_DIR / "results.json"
+
+
+def load_results(folder):
+    try:
+        return json.loads(results_path(folder).read_text())
+    except Exception:
+        return {}
+
+
+def save_results(folder, data):
+    try:
+        ensure_edit_dir(folder)
+        tmp = results_path(folder).with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=1))
+        tmp.replace(results_path(folder))
+    except OSError:
+        pass
+
+
 def edited_flag(folder, path):
     return Path(folder) / EDIT_DIR / f"{Path(path).stem}.edited"
 
@@ -601,7 +622,14 @@ def fix_bleed(img, mask, region=None, stripes=False):
     else:
         near_color = cv2.dilate(strong.astype(np.uint8), ker) > 0
         kw = max(11, int(max(m.shape) * 0.008)) | 1         # bleed bands can be a few px wide
-        near_white = cv2.dilate((m & light & (dev < 6)).astype(np.uint8),
+        # only big white parts (outsole, toe cap): small light bits inside the color - stitching,
+        # eyelets, laces - are ignored
+        white = (m & light & (dev < 12)).astype(np.uint8)
+        white = cv2.morphologyEx(white, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kw, kw)))
+        nw, labw, stw, _ = cv2.connectedComponentsWithStats(white, 8)
+        big = np.zeros(nw, bool)
+        big[1:] = stw[1:, cv2.CC_STAT_AREA] > 0.03 * max(int(m.sum()), 1)
+        near_white = cv2.dilate(big[labw].astype(np.uint8),
                                 cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kw, kw))) > 0
         target = m & light & (dev > 5) & near_color & near_white
     if not target.any():
@@ -1412,7 +1440,8 @@ class App(tk.Tk):
         self.files, self.outputs = [], {}
         self.q, self.worker, self.cancel, self.sessions = queue.Queue(), None, threading.Event(), {}
         self._run_items, self._on_done = [], None
-        self.timings = {}
+        self.results = {}
+        self.timings = getattr(self, "timings", {})
         self._thumbs = {}
         self.build()
         if self.s["folder"] and Path(self.s["folder"]).is_dir():
@@ -1644,6 +1673,7 @@ class App(tk.Tk):
         self.menu.add_command(label="↻ Reprocess with AI (discard touch-ups)",
                               command=lambda: self.tree.selection() and self.process([Path(i) for i in self.tree.selection()], keep=False))
         self.menu.add_separator()
+        self.menu.add_command(label="✎ Touch up…", command=self.touch_up_selected)
         self.menu.add_command(label="Review…", command=self.review)
         self.menu.add_command(label="Open finished file", command=self.open_selected_output)
         self.tree.bind("<Button-3>", self.popup)
@@ -1666,7 +1696,7 @@ class App(tk.Tk):
         prev.rowconfigure(0, weight=1)
         st = ttk.LabelFrame(right, text="Settings", padding=10)
         st.pack(fill="x", side="bottom")
-        ttk.Label(right, text="Right-click photos to reprocess them. Double-click opens the finished file.", foreground="#666").pack(anchor="w", pady=(4, 6), side="bottom")
+        ttk.Label(right, text="Right-click photos to reprocess or touch up. Double-click opens the finished file.", foreground="#666").pack(anchor="w", pady=(4, 6), side="bottom")
         prev.pack(fill="both", expand=True)
         cur = self.s["current"]
         r = 0
@@ -1779,6 +1809,8 @@ class App(tk.Tk):
         self._thumbs.clear()
         self.files = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in EXTS)
         self.outputs = {}
+        self.results = load_results(folder)
+        self.timings = {}
         for p in self.files:
             try:
                 with Image.open(p) as im:
@@ -1787,14 +1819,26 @@ class App(tk.Tk):
                 note = "" if max(w, h) >= 2600 else "low resolution"
             except Exception:
                 size, note = "?", "can't read"
-            for d in (self.s["current"]["out_name"], SMALL_NAME):
-                for ext in (".jpg", ".png"):
-                    o = folder / d / (p.stem + ext)
-                    if o.exists():
-                        self.outputs[str(p)] = o
-            status = "Processed before" if str(p) in self.outputs else "Waiting"
-            self.tree.insert("", "end", iid=str(p), text=p.name, values=(size, status, "", note),
-                             tags=("warn",) if note else ())
+            rec = self.results.get(p.name, {})
+            saved_out = folder / rec["out"] if rec.get("out") else None
+            if saved_out is not None and saved_out.exists():
+                self.outputs[str(p)] = saved_out
+            else:
+                for d in (self.s["current"]["out_name"], SMALL_NAME):
+                    for ext in (".jpg", ".png"):
+                        o = folder / d / (p.stem + ext)
+                        if o.exists():
+                            self.outputs[str(p)] = o
+            took = ""
+            tags = ("warn",) if note else ()
+            if str(p) in self.outputs and rec.get("status"):
+                status, note, tags = rec["status"], rec.get("detail", ""), (rec.get("tag", "ok"),)
+                if rec.get("time") is not None:
+                    took = f"{rec['time']:.1f}s"
+                    self.timings[str(p)] = (rec["time"], rec.get("stages", {}))
+            else:
+                status = "Processed before" if str(p) in self.outputs else "Waiting"
+            self.tree.insert("", "end", iid=str(p), text=p.name, values=(size, status, took, note), tags=tags)
         n = len(self.files)
         self.v_status.set(f"{n} photo(s) found." if n else "No photos in this folder.")
         if self.files:
@@ -1822,8 +1866,36 @@ class App(tk.Tk):
         if self.tree.selection():
             self.menu.tk_popup(e.x_root, e.y_root)
 
+    def touch_up_selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        if iid not in self.outputs or not mask_path(self.folder, iid).exists():
+            messagebox.showinfo(APP, "Process this photo first - touch up works on processed photos.")
+            return
+        if self.busy():
+            messagebox.showinfo(APP, "Wait for processing to finish first.")
+            return
+        TouchUpWindow(self, self, iid, self.folder, on_saved=self.update_result)
+
+    def remember(self, iid, **kw):
+        """Keep a photo's status / notes / time in the folder so they survive restarts."""
+        if not self.folder:
+            return
+        name = Path(iid).name
+        rec = self.results.setdefault(name, {})
+        rec.update(kw)
+        out = self.outputs.get(iid)
+        if out:
+            rec["out"] = str(Path(out).relative_to(self.folder)) if Path(out).is_relative_to(self.folder) else str(out)
+        save_results(self.folder, self.results)
+
     def update_result(self, iid, status, detail, dest):
         tag = {"Done": "ok", "Done (enlarged)": "warn"}.get(status, "bad")
+        if dest:
+            self.outputs[iid] = dest
+        self.remember(iid, status=status, detail=detail, tag=tag)
         if self.tree.exists(iid):
             self.tree.set(iid, "status", status)
             self.tree.set(iid, "detail", detail)
@@ -2040,6 +2112,7 @@ class App(tk.Tk):
                             self.outputs[iid] = dest
                         if tag != "busy":
                             self._run_items.append(iid)
+                            self.remember(iid, status=status, detail=detail, tag=tag)
                         if tag == "busy":
                             self.tree.see(iid)
                         if self.tree.selection() and self.tree.selection()[0] == iid:
@@ -2049,6 +2122,8 @@ class App(tk.Tk):
                     self.timings[iid] = (took, times)
                     if self.tree.exists(iid):
                         self.tree.set(iid, "time", f"{took:.1f}s")
+                        self.remember(iid, time=round(took, 1),
+                                      stages={k: round(v, 2) for k, v in times.items()})
                 elif m[0] == "warn":
                     messagebox.showwarning(APP, m[1])
                 elif m[0] == "error":
