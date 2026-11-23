@@ -13,16 +13,64 @@ print(f"Starting {APP}...")
 print("First run installs the tools it needs (a few minutes, one time only).", flush=True)
 
 
-def ensure():
+# --------------------------------------------------------------- GPU support
+GPU_STATE = Path.home() / ".nordstrom-photo-prep" / "gpu.json"
+
+
+def has_dist(name):
+    """Is a package installed? (checked without loading it - loaded files can't be swapped)"""
+    from importlib import metadata
     try:
-        import rembg, onnxruntime, PIL, pillow_heif, cv2  # noqa
-    except ImportError:
+        metadata.distribution(name)
+        return True
+    except metadata.PackageNotFoundError:
+        return False
+
+
+def setup_gpu_runtime(wanted):
+    """Windows: swap the CPU AI engine for DirectML, which runs the AI on any DirectX 12
+    graphics card (NVIDIA, AMD, Intel). Done once, before the engine is loaded."""
+    if os.name != "nt" or not wanted or has_dist("onnxruntime-directml"):
+        return
+    try:
+        if json.loads(GPU_STATE.read_text()).get("failed"):
+            return
+    except Exception:
+        pass
+    print("Setting up graphics card (GPU) support - one time, about a minute...", flush=True)
+    pip = [sys.executable, "-m", "pip"]
+    try:
+        for d in ("onnxruntime", "onnxruntime-gpu"):
+            if has_dist(d):
+                subprocess.check_call(pip + ["uninstall", "-y", "--quiet", d])
+        subprocess.check_call(pip + ["install", "--quiet", "onnxruntime-directml"])
+    except Exception as e:
+        print("GPU support couldn't be installed - using the processor instead.", flush=True)
+        GPU_STATE.parent.mkdir(parents=True, exist_ok=True)
+        GPU_STATE.write_text(json.dumps({"failed": str(e)[:300]}))
+        if not has_dist("onnxruntime"):
+            subprocess.call(pip + ["install", "--quiet", "onnxruntime"])
+
+
+def ensure_tools(gpu_wanted):
+    need = [d for d in ("rembg", "pillow", "pillow-heif", "opencv-python-headless") if not has_dist(d)]
+    if not any(has_dist(d) for d in ("onnxruntime", "onnxruntime-directml", "onnxruntime-gpu")):
+        need.append("onnxruntime")
+    if need:
         print("Installing tools...", flush=True)
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet",
-                               "rembg[cpu]", "pillow", "pillow-heif", "opencv-python-headless"])
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", *need])
+    setup_gpu_runtime(gpu_wanted)
 
 
-ensure()
+def _gpu_setting():
+    try:
+        f = Path(os.environ.get("APPDATA", Path.home())) / "NordstromPhotoPrep" / "settings.json"
+        return json.loads(f.read_text()).get("use_gpu", True)
+    except Exception:
+        return True
+
+
+ensure_tools(_gpu_setting())
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -71,13 +119,30 @@ def to_srgb(img):
 MODELS = {"best": "birefnet-general", "fast": "isnet-general-use"}
 
 
-def make_session(quality):
-    """AI model session. 'best' = BiRefNet (fine detail, ~1 GB download, needs ~6 GB RAM)."""
+def make_session(quality, gpu=True):
+    """AI model session. 'best' = BiRefNet (fine detail, ~1 GB download, needs ~6 GB RAM).
+    gpu: run on the graphics card through DirectML when it's available."""
     import onnxruntime as ort
     from rembg import new_session
     so = ort.SessionOptions()
     so.enable_cpu_mem_arena = False   # lower peak memory
-    return new_session(MODELS[quality], sess_opts=so)
+    providers = ["CPUExecutionProvider"]
+    if gpu and "DmlExecutionProvider" in ort.get_available_providers():
+        so.enable_mem_pattern = False                         # DirectML requirements
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        providers = ["DmlExecutionProvider", "CPUExecutionProvider"]
+    return new_session(MODELS[quality], sess_opts=so, providers=providers)
+
+
+def session_device(sessions):
+    """'GPU' if any model is actually running on the graphics card, else 'CPU'."""
+    for s in (sessions or {}).values():
+        try:
+            if s.inner_session.get_providers()[0] == "DmlExecutionProvider":
+                return "GPU"
+        except Exception:
+            pass
+    return "CPU"
 
 
 def mask_from_white(img, tol=12):
@@ -432,7 +497,7 @@ def process_one(path, folder, s, session, keep_edits=True, times=None):
         return save_output(canvas, scale, path, folder, s, note)
 
 
-def log_timings(folder, rows):
+def log_timings(folder, rows, device="CPU"):
     """Append per-photo stage timings to .photoprep/timings.csv (for finding slow spots)."""
     import csv, datetime, platform
     try:
@@ -446,7 +511,7 @@ def log_timings(folder, rows):
             now = datetime.datetime.now().isoformat(timespec="seconds")
             for name, quality, total, times in rows:
                 w.writerow([now, name, quality, f"{total:.2f}"] + [f"{times.get(x, 0):.2f}" for x in STAGES]
-                           + [os.cpu_count(), platform.processor() or platform.machine()])
+                           + [os.cpu_count(), f"{device} | " + (platform.processor() or platform.machine())])
     except OSError:
         pass
 
@@ -1772,6 +1837,14 @@ class App(tk.Tk):
         self.v_quality = tk.StringVar(value=cur.get("quality", "best"))
         ttk.Radiobutton(qf, text="Best (cleanest edges, slower)", value="best", variable=self.v_quality).pack(side="left")
         ttk.Radiobutton(qf, text="Fast", value="fast", variable=self.v_quality).pack(side="left", padx=8)
+        r += 1
+        gf = ttk.Frame(st)
+        gf.grid(row=r, column=0, columnspan=2, sticky="w", pady=2)
+        self.v_gpu = tk.BooleanVar(value=self.s.get("use_gpu", True))
+        ttk.Checkbutton(gf, text="Use graphics card (GPU)", variable=self.v_gpu, command=self.toggle_gpu).pack(side="left")
+        self.lbl_gpu = ttk.Label(gf, foreground="#666")
+        self.lbl_gpu.pack(side="left", padx=8)
+        self.after(500, self.show_gpu_state)
 
         r += 1
         uf = ttk.Frame(st)
@@ -2023,8 +2096,32 @@ class App(tk.Tk):
                     self.q.put(("status", "Loading the Best-quality model (first time downloads ~1 GB)…"))
                 else:
                     self.q.put(("status", "Loading the Fast model (first time downloads ~180 MB)…"))
-                self.sessions[q] = make_session(q)
+                self.sessions[q] = make_session(q, gpu=self.gpu_on())
         return {q: self.sessions[q] for q in need}
+
+    def gpu_on(self):
+        return self.s.get("use_gpu", True) and not getattr(self, "_gpu_failed", False)
+
+    def toggle_gpu(self):
+        self.s["use_gpu"] = bool(self.v_gpu.get())
+        self._gpu_failed = False
+        self.save_settings()
+        if not self.busy():
+            self.sessions.clear()       # reload the models on the new device next run
+        self.show_gpu_state()
+
+    def show_gpu_state(self):
+        import onnxruntime as ort
+        avail = "DmlExecutionProvider" in ort.get_available_providers()
+        if not self.s.get("use_gpu", True):
+            txt = "off - using the processor"
+        elif not avail:
+            txt = "not available - using the processor"
+        elif getattr(self, "_gpu_failed", False):
+            txt = "failed this session - using the processor"
+        else:
+            txt = "on"
+        self.lbl_gpu.config(text=txt)
 
     def run(self, files, s, folder, keep_edits=True):
         try:
@@ -2053,12 +2150,20 @@ class App(tk.Tk):
                         status, detail, dest = process_one(p, folder, s, session, keep_edits, times)
                     except Exception as e:
                         out_of_memory = isinstance(e, MemoryError) or "alloc" in str(e).lower()
-                        if s.get("quality") != "best" or not out_of_memory:
+                        if session_device(session) == "GPU":       # graphics card problem: use the processor
+                            self._gpu_failed = True
+                            self.sessions.clear()
+                            self.q.put(("warn", "The graphics card couldn't run the AI, so this run switched to "
+                                                f"the processor (slower).\n\nDetails: {str(e)[:300]}"))
+                            self.q.put(("gpu",))
+                            session = self.get_session(s.get("quality", "best"))
+                        elif s.get("quality") == "best" and out_of_memory:
+                            self.q.put(("warn", "Not enough memory for Best quality - switching this run to Fast."))
+                            s["quality"] = "fast"
+                            self.sessions.pop("best", None)
+                            session = self.get_session("fast")
+                        else:
                             raise
-                        self.q.put(("warn", "Not enough memory for Best quality - switching this run to Fast."))
-                        s["quality"] = "fast"
-                        self.sessions.pop("best", None)
-                        session = self.get_session("fast")
                         times = {}
                         status, detail, dest = process_one(p, folder, s, session, keep_edits, times)
                     tag = {"Done": "ok", "Done (enlarged)": "warn", "Too small": "bad"}.get(status, "bad")
@@ -2074,12 +2179,13 @@ class App(tk.Tk):
                 log_rows.append((p.name, s.get("quality", "best") if s["remove_bg"] else "no-AI", took, times))
                 self.q.put(("time", str(p), took, times))
                 self.q.put(("prog", i))
-            log_timings(folder, log_rows)
+            log_timings(folder, log_rows, session_device(session) if s["remove_bg"] else "CPU")
             if done_times:
                 self._last_run = (len(done_times), time.perf_counter() - t_run, setup)
             if not self.cancel.is_set():
                 total = time.perf_counter() - t_run
-                msg = (f"Finished {len(done_times)} photo(s) in {fmt_secs(total)} "
+                dev = session_device(session) if s["remove_bg"] else "CPU"
+                msg = (f"Finished {len(done_times)} photo(s) on the {dev} in {fmt_secs(total)} "
                        f"(avg {total / max(len(done_times), 1):.1f}s each"
                        + (f", +{setup:.0f}s loading models" if setup >= 1 else "") + ").  "
                        f"{counts['ok']} ready in '{s['out_name']}'.")
@@ -2124,6 +2230,8 @@ class App(tk.Tk):
                         self.tree.set(iid, "time", f"{took:.1f}s")
                         self.remember(iid, time=round(took, 1),
                                       stages={k: round(v, 2) for k, v in times.items()})
+                elif m[0] == "gpu":
+                    self.show_gpu_state()
                 elif m[0] == "warn":
                     messagebox.showwarning(APP, m[1])
                 elif m[0] == "error":

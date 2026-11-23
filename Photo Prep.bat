@@ -1,4 +1,4 @@
-@echo off & title Photo Prep & (where py >nul 2>&1 || (echo Python is not installed - installing it now... & winget install -e --id Python.Python.3.12 --accept-package-agreements --accept-source-agreements & echo. & echo Done. Close this window and double-click the file again. & pause & exit /b)) & py -u -x "%~f0" %* & pause & exit /b
+@echo off & title White Background & (where py >nul 2>&1 || (echo Python is not installed - installing it now... & winget install -e --id Python.Python.3.12 --accept-package-agreements --accept-source-agreements & echo. & echo Done. Close this window and double-click the file again. & pause & exit /b)) & py -u -x "%~f0" %* & pause & exit /b
 # ---------------------------------------------------------------------------
 # Everything below is Python. Drop this .bat into a folder of photos and
 # double-click it (or drag a folder onto it).
@@ -19,27 +19,65 @@ MARGIN = 0.06          # white space on each side (0.06 = 6%); lower = bigger pr
 OUT_NAME = "White Background"
 SMALL_NAME = "Too small - reshoot"
 MAX_MB = 20
+USE_GPU = True         # run the AI on the graphics card when possible (much faster)
 QUALITY = "best"       # "best" = cleanest edges (BiRefNet, ~1 GB download, slower); "fast" = quicker, rougher edges
 
-import io, re, subprocess, sys
+import io, json, os, re, subprocess, sys
 from pathlib import Path
 print("Starting... loading the background-removal tools.")
 print("The first run can sit here quietly for 1-3 minutes while they set up - that is normal.\n", flush=True)
 
 
-def ensure(pkgs, test):
+# --------------------------------------------------------------- GPU support
+GPU_STATE = Path.home() / ".nordstrom-photo-prep" / "gpu.json"
+
+
+def has_dist(name):
+    """Is a package installed? (checked without loading it - loaded files can't be swapped)"""
+    from importlib import metadata
     try:
-        test()
-    except ImportError:
-        print("First run: installing tools (one time only, a few minutes)...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", *pkgs])
+        metadata.distribution(name)
+        return True
+    except metadata.PackageNotFoundError:
+        return False
 
 
-def _t1():
-    import rembg, onnxruntime, PIL, pillow_heif, cv2  # noqa
+def setup_gpu_runtime(wanted):
+    """Windows: swap the CPU AI engine for DirectML, which runs the AI on any DirectX 12
+    graphics card (NVIDIA, AMD, Intel). Done once, before the engine is loaded."""
+    if os.name != "nt" or not wanted or has_dist("onnxruntime-directml"):
+        return
+    try:
+        if json.loads(GPU_STATE.read_text()).get("failed"):
+            return
+    except Exception:
+        pass
+    print("Setting up graphics card (GPU) support - one time, about a minute...", flush=True)
+    pip = [sys.executable, "-m", "pip"]
+    try:
+        for d in ("onnxruntime", "onnxruntime-gpu"):
+            if has_dist(d):
+                subprocess.check_call(pip + ["uninstall", "-y", "--quiet", d])
+        subprocess.check_call(pip + ["install", "--quiet", "onnxruntime-directml"])
+    except Exception as e:
+        print("GPU support couldn't be installed - using the processor instead.", flush=True)
+        GPU_STATE.parent.mkdir(parents=True, exist_ok=True)
+        GPU_STATE.write_text(json.dumps({"failed": str(e)[:300]}))
+        if not has_dist("onnxruntime"):
+            subprocess.call(pip + ["install", "--quiet", "onnxruntime"])
 
 
-ensure(["rembg[cpu]", "pillow", "pillow-heif", "opencv-python-headless"], _t1)
+def ensure_tools(gpu_wanted):
+    need = [d for d in ("rembg", "pillow", "pillow-heif", "opencv-python-headless") if not has_dist(d)]
+    if not any(has_dist(d) for d in ("onnxruntime", "onnxruntime-directml", "onnxruntime-gpu")):
+        need.append("onnxruntime")
+    if need:
+        print("Installing tools...", flush=True)
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", *need])
+    setup_gpu_runtime(gpu_wanted)
+
+
+ensure_tools(USE_GPU)
 
 import pillow_heif
 from PIL import Image, ImageCms, ImageOps
@@ -51,13 +89,30 @@ import numpy as np
 MODELS = {"best": "birefnet-general", "fast": "isnet-general-use"}
 
 
-def make_session(quality):
-    """AI model session. 'best' = BiRefNet (fine detail, ~1 GB download, needs ~6 GB RAM)."""
+def make_session(quality, gpu=True):
+    """AI model session. 'best' = BiRefNet (fine detail, ~1 GB download, needs ~6 GB RAM).
+    gpu: run on the graphics card through DirectML when it's available."""
     import onnxruntime as ort
     from rembg import new_session
     so = ort.SessionOptions()
     so.enable_cpu_mem_arena = False   # lower peak memory
-    return new_session(MODELS[quality], sess_opts=so)
+    providers = ["CPUExecutionProvider"]
+    if gpu and "DmlExecutionProvider" in ort.get_available_providers():
+        so.enable_mem_pattern = False                         # DirectML requirements
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        providers = ["DmlExecutionProvider", "CPUExecutionProvider"]
+    return new_session(MODELS[quality], sess_opts=so, providers=providers)
+
+
+def session_device(sessions):
+    """'GPU' if any model is actually running on the graphics card, else 'CPU'."""
+    for s in (sessions or {}).values():
+        try:
+            if s.inner_session.get_providers()[0] == "DmlExecutionProvider":
+                return "GPU"
+        except Exception:
+            pass
+    return "CPU"
 
 
 def mask_from_white(img, tol=12):
@@ -223,7 +278,8 @@ out.mkdir(exist_ok=True)
 print(f"Processing {len(files)} photo(s) in {src}")
 print("Loading background-removal model...")
 print("(Best quality downloads ~1 GB the first time.)" if QUALITY == "best" else "")
-sessions = {q: make_session(q) for q in (["best", "fast"] if QUALITY == "best" else ["fast"])}
+sessions = {q: make_session(q, USE_GPU) for q in (["best", "fast"] if QUALITY == "best" else ["fast"])}
+print(f"AI is running on the {'graphics card (GPU)' if session_device(sessions) == 'GPU' else 'processor (CPU)'}.")
 
 ok, too_small, bad_names = 0, [], []
 for i, f in enumerate(files, 1):

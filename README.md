@@ -26,6 +26,8 @@ Just double-click either file.
 4. Centers it on a pure white (RGB 255) 2640 × 4048 canvas
 5. Saves a max-quality JPG under 20 MB into a `White Background` subfolder
 
+**Graphics card (GPU).** On Windows, the first launch sets up DirectML, which runs the AI models on any DirectX 12 graphics card (NVIDIA, AMD or Intel) — usually several times faster than the processor. **Use graphics card (GPU)** in the app's settings turns it on or off (`USE_GPU` near the top of `Photo Prep.bat`). If the graphics card fails during a run, that run switches to the processor and tells you. The timing log records which one each photo ran on.
+
 **Quality.** *Best* (the default) uses the BiRefNet AI model, which gives the cleanest edges on fur, light soles against a light backdrop, and the gaps between tread lugs, and doesn't keep shadows as part of the shoe. It also runs the Fast model as a cross-check: white parts BiRefNet can miss on a light backdrop (white toe caps, rubber sidewalls) are added back when the Fast model is confident about them and they aren't shadows. It's a ~1 GB one-time download, takes roughly 10–50 seconds per photo depending on your PC, and needs about 6 GB of free memory; if memory runs out, the app switches that run to Fast. *Fast* uses a smaller model (a few seconds per photo) with rougher edges. Either way, edges are cleaned of background color and tightened by 1 px so the background is pure white. Set it in the app's settings, or with `QUALITY = "best"` / `"fast"` near the top of `Photo Prep.bat`.
 
 Originals are never changed. Supported: JPG, PNG, HEIC, WEBP, TIFF, BMP.
